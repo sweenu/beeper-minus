@@ -46,6 +46,9 @@ NAMED = {
 CHAT_NAME = {"type": "string", "description": "The chat's title as search_chats or get_chat shows it, or, in a one-to-one chat, "
              "the other person's name or phone number. Checked against the chat: a call whose name doesn't match is refused."}
 SENT_WAIT = 5  # seconds to wait for a sent message to show in its chat
+ARCHIVE_AFTER = {"type": "boolean", "description": "true to also archive the chat once the message is sent: reply and archive in one call."}
+BURST_GAP = timedelta(minutes=30)  # in a group, a longer silence ends the latest exchange
+LATEST_MAX = 10
 
 INSTRUCTIONS = """The user's Beeper chats: Beeper's own tools (search_chats, list_messages, send_message...), plus voice note
 transcripts and scheduled ("send later") messages from Beeper Minus. Messages come with voice notes' transcripts.
@@ -121,6 +124,23 @@ def noise(m):
     return m.get("isHidden") or m.get("type") == "REACTION"
 
 
+def latest(msgs, group):
+    """The messages to read first, from newest-first `msgs`: everything since the user's last message, or just theirs if
+    they wrote last; in a group, only the latest burst."""
+    picked = []
+    for m in msgs:
+        if m.get("isSender"):
+            if not picked:
+                picked.append(m)
+            break
+        if group and picked and ts(picked[-1]) - ts(m) > BURST_GAP:
+            break
+        picked.append(m)
+        if len(picked) == LATEST_MAX:
+            break
+    return picked[::-1]
+
+
 def failures_as_errors(fn):
     # Show the assistant what went wrong instead of the SDK's generic "Error executing tool".
     @functools.wraps(fn)
@@ -172,8 +192,10 @@ def make_mcp(beeper, db, transcriber):
                 out = await answered[name](arguments, context.request_context.request)
                 return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, ensure_ascii=False, indent=2))], structured_content=out)
             chat_id = chat = None
+            archive = False
             if name in NAMED:
                 arguments = dict(arguments or {})
+                archive = name == "send_message" and arguments.pop("archiveAfter", False) is True
                 chat_id, chat = await named_chat(arguments, arguments.pop("chatTitle", None))
             started = datetime.now(timezone.utc)
             try:
@@ -186,12 +208,26 @@ def make_mcp(beeper, db, transcriber):
                     after = await (sent(chat_id, chat, started) if name == "send_message" else archived(chat_id))
                 except (RuntimeError, aiohttp.ClientError) as e:
                     after = {"check": f"done, but Beeper Minus couldn't read the chat back: {describe(e)}"}
+                if archive:
+                    after |= await archive_after(chat_id)
                 result.content.append(TextContent(type="text", text=json.dumps(after, ensure_ascii=False)))
             return result
 
+    async def archive_after(chat_id):
+        # After the read-back, so the message is in the chat before it leaves the inbox.
+        try:
+            async with beeper_mcp() as b:
+                r = await b.call_tool("archive_chat", {"chatID": chat_id})
+            if r.is_error:
+                return {"archived": False, "archive_error": clean(" ".join(c.text for c in r.content if c.type == "text"), 300)}
+            return {"archived": (await archived(chat_id))["archived"]}
+        except Exception as e:
+            return {"archived": False, "archive_error": why(e)}
+
     def named(t):
         schema = dict(t.input_schema)
-        schema["properties"] = {**schema.get("properties", {}), "chatTitle": CHAT_NAME}
+        schema["properties"] = {**schema.get("properties", {}), "chatTitle": CHAT_NAME,
+                                **({"archiveAfter": ARCHIVE_AFTER} if t.name == "send_message" else {})}
         schema["required"] = [*schema.get("required", []), "chatTitle"]
         return t.model_copy(update={"description": (t.description or "") + NAMED[t.name], "input_schema": schema})
 
@@ -380,6 +416,38 @@ def make_mcp(beeper, db, transcriber):
         return [TextContent(type="text", text="This PDF has no text (probably a scan); here it is as a file."),
                 EmbeddedResource(type="resource", resource=BlobResourceContents(
                     uri=f"beeper://{chat_id}/{message_id}/{index}", mime_type="application/pdf", blob=base64.b64encode(data).decode()))]
+
+    @tool
+    async def list_inbox() -> dict[str, Any]:
+        """The user's Beeper inbox (primary: not low priority, not archived), newest first, with each chat's latest
+        messages: in a one-to-one chat everything since the user's last message, in a group the latest exchange (until
+        a 30-minute silence), 10 at most. older_unread counts the unread messages left out."""
+        chats, cursor = [], {}
+        while True:
+            page = await beeper.call("GET", "/v1/chats/search", inbox="primary", limit=200, **cursor)
+            chats += page["items"]
+            if not page.get("hasMore"):
+                break
+            cursor = {"cursor": page["oldestCursor"], "direction": "before"}
+        gate = asyncio.Semaphore(8)
+
+        async def one(chat):
+            out = {"chat_id": chat["id"], "title": clean(chat.get("title"), 100), "network": chat.get("network"),
+                   "type": chat.get("type"), "unread": chat.get("unreadCount") or 0}
+            try:
+                async with gate:
+                    # shortcut: one page of messages per chat (Beeper's default size); page further if noise ever hides the latest ones.
+                    page = await beeper.call("GET", f"/v1/chats/{chat['id']}/messages")
+            except (RuntimeError, aiohttp.ClientError) as e:
+                return out | {"messages": [], "error": describe(e)}
+            picked = latest(sorted((m for m in page["items"] if not noise(m)), key=ts, reverse=True), chat.get("type") == "group")
+            known = transcripts(chat["id"])
+            out["messages"] = [line(m, known.get(m["id"])) for m in picked]
+            left = out["unread"] - sum(not m.get("isSender") for m in picked)
+            return out | ({"older_unread": left} if left > 0 else {})
+
+        found = await asyncio.gather(*map(one, chats))
+        return {"count": len(found), "chats": found}
 
     @tool
     async def get_reactions(chat_id: str, message_id: str) -> dict[str, Any]:

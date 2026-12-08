@@ -452,6 +452,51 @@ async def setup_flow(static):
         await fake_runner.cleanup()
 
 
+async def inbox(call, fake):
+    """list_inbox, on a fresh set of chats (put back afterwards): the primary inbox, newest first, each with its latest messages."""
+    T = fake_beeper.text
+    saved = dict(fake["chats"]), dict(fake["messages"])
+    fake["chats"].clear(), fake["messages"].clear()
+    chats = [fake_beeper.chat("!t-alice", "Alice", "WhatsApp", 5, unread=2), fake_beeper.chat("!club", "Club", "Signal", 10, type="group", unread=5),
+             fake_beeper.chat("!fam", "Family", "Signal", 30, type="group"), fake_beeper.chat("!quiet", "Quiet", "Telegram", 40),
+             fake_beeper.chat("!bob", "Bob", "Telegram", 1, low_priority=True), fake_beeper.chat("!old", "Old", "Slack", 0, archived=True)]
+    fake["chats"].update({c["id"]: c for c in chats})
+    fake["messages"].update({c["id"]: [] for c in chats})
+    fake["messages"]["!t-alice"] += [T("t1", "!t-alice", 60, "Tu viens ?"), T("t2", "!t-alice", 50, "Oui", is_sender=True),
+                                     fake_beeper.voice("t3", "!t-alice", 6), T("t4", "!t-alice", 5, "Écoute ça")]
+    fake["messages"]["!club"] += [T("c1", "!club", 200, "old one", sender="Zoé"), T("c2", "!club", 100, "still old", sender="Zoé"),
+                                  T("c3", "!club", 12, "Ce soir ?", sender="Léo"), T("c4", "!club", 11, "Oui 20h", sender="Zoé"),
+                                  T("c5", "!club", 10, "Je réserve", sender="Léo")]
+    fake["messages"]["!fam"] += [T("m1", "!fam", 30, "Dimanche midi", sender="Mum"), T("m2", "!fam", 29, "", sender="Mum") | {"type": "REACTION"}]
+    fake["messages"]["!quiet"] += [T("q1", "!quiet", 40, "", sender="Q") | {"isHidden": True}]
+    try:
+        err, out = await call("list_inbox")
+        assert not err, out
+        ids = [c["chat_id"] for c in out["chats"]]
+        assert ids == ["!t-alice", "!club", "!fam", "!quiet"] and out["count"] == 4, out  # newest first; no low priority, no archive
+        alice, club, fam, quiet = out["chats"]
+        assert [m.split(" · #")[1].split(":")[0] for m in alice["messages"]] == ["t3", "t4"], alice  # since my "Oui"
+        assert "[voice note" in alice["messages"][0] and "older_unread" not in alice and alice["type"] == "single", alice
+        assert [m.rsplit(": ", 1)[1] for m in club["messages"]] == ["Ce soir ?", "Oui 20h", "Je réserve"], club  # the burst
+        assert club["older_unread"] == 2 and club["type"] == "group" and club["title"] == "Club", club
+        assert [m.rsplit(": ", 1)[1] for m in fam["messages"]] == ["Dimanche midi"] and quiet["messages"] == [], (fam, quiet)
+        # I wrote last in the group: just my message, and everything unread is older.
+        fake["messages"]["!club"].append(T("c6", "!club", 1, "J'arrive", is_sender=True))
+        # Ten at most.
+        fake["messages"]["!t-alice"] += [T(f"n{i}", "!t-alice", 4, f"msg {i}") for i in range(12)]
+        fake["page"], fake["fail"]["messages"] = 2, {"!fam"}  # two chats a page; Family's messages fail once
+        err, out = await call("list_inbox")
+        assert not err and out["count"] == 4, out
+        alice, club, fam, _ = out["chats"]
+        assert len(alice["messages"]) == 10 and "older_unread" not in alice, alice
+        assert [m.rsplit(": ", 1)[1] for m in club["messages"]] == ["J'arrive"] and club["older_unread"] == 5, club
+        assert fam["error"] and fam["messages"] == [] and fam["title"] == "Family", fam
+    finally:
+        fake["page"], fake["fail"]["messages"] = 200, set()
+        fake["chats"].clear(), fake["messages"].clear()
+        fake["chats"].update(saved[0]), fake["messages"].update(saved[1])
+
+
 async def mcp_tools(api, db, fake, alice, beeper):
     """An AI assistant reaches transcripts and send later over MCP, like the web app does, next to Beeper's own tools."""
     stop_beeper_mcp = await serve(fake_beeper_mcp(fake), 23394)
@@ -463,12 +508,15 @@ async def mcp_tools(api, db, fake, alice, beeper):
 
         tools = {t.name: t for t in (await ai.list_tools()).tools}
         assert tools.keys() == {"search_transcriptions", "transcribe_message", "list_scheduled", "schedule_message", "edit_scheduled", "unschedule",
-                                "get_reactions", "wait_for_message", "read_attachment", "download_attachment", "send_message", "archive_chat", "react", "list_messages", "search_messages"}, tools.keys()
+                                "get_reactions", "wait_for_message", "list_inbox", "read_attachment", "download_attachment", "send_message", "archive_chat", "react", "list_messages", "search_messages"}, tools.keys()
         # Beeper's message tools keep Beeper's parameters and description, and are answered by us.
         assert tools["list_messages"].input_schema["required"] == ["chatID"] and tools["list_messages"].description.startswith("List messages")
         # Sending and archiving name the chat, checked against it, and answer with what the chat now shows.
         assert tools["send_message"].input_schema["required"] == ["chatID", "text", "chatTitle"], tools["send_message"].input_schema
         assert "chatTitle" not in tools["react"].input_schema["properties"]
+        assert "archiveAfter" in tools["send_message"].input_schema["properties"] and "archiveAfter" not in tools["send_message"].input_schema["required"]
+        assert "archiveAfter" not in tools["archive_chat"].input_schema["properties"]
+        await inbox(call, fake)
         fake["chats"][alice]["participants"]["items"] = [{"id": "@me", "fullName": "Me", "isSelf": True},
                                                          {"id": "@alice", "fullName": "Alice Martin", "phoneNumber": "+33 6 12 34 56 78"}]
         before = len(fake["messages"][alice])
@@ -486,6 +534,11 @@ async def mcp_tools(api, db, fake, alice, beeper):
             before += 1
         r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice"})
         assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and fake["chats"][alice]["isArchived"], r
+        fake["chats"][alice]["isArchived"] = False
+        # Reply and archive in one call: archived once the message is in the chat.
+        r = await ai.call_tool("send_message", {"chatID": alice, "text": "done", "chatTitle": "Alice", "archiveAfter": True})
+        out = json.loads(r.content[-1].text)
+        assert not r.is_error and out["status"] == "sent" and out["archived"] is True and fake["chats"][alice]["isArchived"], r
         fake["chats"][alice]["isArchived"] = False
         fake["chats"][alice]["participants"]["items"] = []
 

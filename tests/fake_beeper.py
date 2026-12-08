@@ -55,10 +55,10 @@ def text(id, chat, minutes_ago, body, sender="Alice", is_sender=False):
     }
 
 
-def chat(id, title, network, minutes_ago, type="single", archived=False, unread=0):
+def chat(id, title, network, minutes_ago, type="single", archived=False, unread=0, low_priority=False):
     return {
         "id": id, "accountID": network.lower(), "network": network, "title": title, "type": type,
-        "unreadCount": unread, "isArchived": archived, "lastActivity": iso(minutes_ago),
+        "unreadCount": unread, "isArchived": archived, "isLowPriority": low_priority, "lastActivity": iso(minutes_ago),
         "participants": {"items": [], "hasMore": False, "total": 2},
     }
 
@@ -112,7 +112,8 @@ def make_app(state="ready"):
     app = web.Application()
     chats, messages = seed()
     app["chats"], app["messages"], app["sockets"] = chats, messages, []
-    app["fail"] = {"search": 0}  # requests to refuse next, to test recovery
+    app["fail"] = {"search": 0, "messages": set()}  # requests to refuse next (chat IDs for messages), to test recovery
+    app["page"] = 200  # most chats a search returns per page
     # Sign-in and encryption setup, as GET /v1/app/setup reports it.
     app["setup"] = {"state": state, "e2ee": {}, "verification": None}
     routes = web.RouteTableDef()
@@ -321,13 +322,18 @@ def make_app(state="ready"):
             raise web.HTTPServiceUnavailable()
         inbox, words = request.query.get("inbox"), request.query.get("query", "").lower().split()
         # Like Beeper's "titles" scope: every word in the title or the network name.
+        boxes = {None: lambda c: True, "archive": lambda c: c["isArchived"],
+                 "primary": lambda c: not c["isArchived"] and not c.get("isLowPriority"),
+                 "low-priority": lambda c: not c["isArchived"] and c.get("isLowPriority")}
         items = [
             with_preview(c) for c in chats.values()
-            if (inbox is None or (inbox == "archive") == c["isArchived"]) and all(w in f"{c['title']} {c['network']}".lower() for w in words)
+            if boxes[inbox](c) and all(w in f"{c['title']} {c['network']}".lower() for w in words)
         ]
         # Searches come back by relevance (here: alphabetically), lists by recency.
         items.sort(key=lambda c: c["title"]) if words else items.sort(key=lambda c: c["lastActivity"], reverse=True)
-        return web.json_response({"items": items, "hasMore": False})
+        start = int(request.query["cursor"]) if request.query.get("direction") == "before" else 0
+        end = start + min(int(request.query.get("limit", 50)), app["page"])
+        return web.json_response({"items": items[start:end], "hasMore": end < len(items), "oldestCursor": str(end)})
 
     @routes.get("/v1/chats/{id}")
     async def get_chat(request):
@@ -336,6 +342,9 @@ def make_app(state="ready"):
     @routes.get("/v1/chats/{id}/messages")
     async def list_messages(request):
         find(request.match_info["id"])
+        if request.match_info["id"] in app["fail"]["messages"]:
+            app["fail"]["messages"].discard(request.match_info["id"])
+            raise web.HTTPInternalServerError()
         return web.json_response({"items": list(reversed(messages[request.match_info["id"]])), "hasMore": False})
 
     @routes.get("/v1/messages/search")
