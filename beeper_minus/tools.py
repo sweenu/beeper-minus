@@ -40,12 +40,11 @@ ATTACHMENT_URI = re.compile(r"^beeper-mcp://attachments/([^/]+)/([^/]+)/(\d+)$")
 # Beeper's tools that act on one chat by ID. They also take the chat's name, checked against the chat, so that whoever
 # approves the call (a person, or an assistant's permission check that never sees tool results) can tell who it goes to.
 NAMED = {
-    "send_message": "\nAnswers with the message as the chat now shows it: no need to look it up again to check it was sent.",
+    "send_message": "\nAnswers as soon as Beeper accepts the message (the chat may take a few seconds to show it): no need to look it up again to check.",
     "archive_chat": "\nAnswers as soon as Beeper accepts the change (the chat may take a few seconds to show it): no need to look it up again to check.",
 }
 CHAT_NAME = {"type": "string", "description": "The chat's title as search_chats or get_chat shows it, or, in a one-to-one chat, "
              "the other person's name or phone number. Checked against the chat: a call whose name doesn't match is refused."}
-SENT_WAIT = 5  # seconds to wait for a sent message to show in its chat
 ARCHIVE_AFTER = {"type": "boolean", "description": "true to also archive the chat once the message is sent: reply and archive in one call."}
 BURST_GAP = timedelta(minutes=30)  # in a group, a longer silence ends the latest exchange
 LATEST_MAX = 10
@@ -197,24 +196,19 @@ def make_mcp(beeper, db, transcriber):
                 arguments = dict(arguments or {})
                 archive = name == "send_message" and arguments.pop("archiveAfter", False) is True
                 chat_id, chat = await named_chat(arguments, arguments.pop("chatTitle", None))
-            started = datetime.now(timezone.utc)
             try:
                 async with beeper_mcp() as b:
                     result = await b.call_tool(name, arguments)
             except Exception as e:
                 raise ToolError(f"Beeper's MCP: {why(e)}")
             if chat_id and not result.is_error:
-                try:
-                    after = await sent(chat_id, chat, started) if name == "send_message" else archived(chat, arguments.get("archived") is not False)
-                except (RuntimeError, aiohttp.ClientError) as e:
-                    after = {"check": f"done, but Beeper Minus couldn't read the chat back: {describe(e)}"}
+                after = accepted(chat) | ({"status": "sent"} if name == "send_message" else {"archived": arguments.get("archived") is not False})
                 if archive:
                     after |= await archive_after(chat_id)
                 result.content.append(TextContent(type="text", text=json.dumps(after, ensure_ascii=False)))
             return result
 
     async def archive_after(chat_id):
-        # After the read-back, so the message is in the chat before it leaves the inbox.
         try:
             async with beeper_mcp() as b:
                 r = await b.call_tool("archive_chat", {"chatID": chat_id})
@@ -261,21 +255,9 @@ def make_mcp(beeper, db, transcriber):
                             + (" / ".join(repr(clean(n, 100)) for n in known) or "untitled"))
         return chat_id, chat
 
-    async def sent(chat_id, chat, started):
-        # Beeper's send answers before the message is in the chat; read it back so nobody has to search for it.
-        since = started - timedelta(seconds=2)
-        for _ in range(SENT_WAIT * 2):
-            page = await beeper.call("GET", f"/v1/chats/{chat_id}/messages")
-            mine = [m for m in page["items"] if m.get("isSender") and not noise(m) and ts(m) > since]
-            if mine:
-                return {"status": "sent", "chat_id": chat_id, "chat": clean(names(chat)[0] if names(chat) else "", 100),
-                        "network": chat.get("network"), "message": line(max(mine, key=ts))}
-            await asyncio.sleep(0.5)
-        return {"status": "accepted by Beeper, not in the chat yet", "chat_id": chat_id}
-
-    def archived(chat, want):
-        # Beeper's sync shows the change seconds later; its answer is what counts, so nobody waits or searches to check.
-        return {"chat_id": chat["id"], "chat": clean(names(chat)[0] if names(chat) else "", 100), "network": chat.get("network"), "archived": want}
+    def accepted(chat):
+        # Beeper's sync shows a send or an archive seconds later; its answer is what counts, so nobody waits or searches to check.
+        return {"chat_id": chat["id"], "chat": clean(names(chat)[0] if names(chat) else "", 100), "network": chat.get("network")}
 
     mcp = WithBeeper("beeper-minus", instructions=INSTRUCTIONS)
 

@@ -16,8 +16,8 @@ own server:
   (which saves to the server's disk) is answered with a download link and a `curl` command instead, so the
   assistant can save the file on the computer it runs on. Beeper's `send_message` and `archive_chat` also take
   a `chatTitle` (the chat's title, or the other person's name or number), checked against the chat, so an approval
-  prompt says who the message goes to instead of a chat ID; they answer with the sent message as the chat shows it,
-  or that the archive was accepted, so the assistant doesn't search again to check; `send_message` with `archiveAfter`
+  prompt says who the message goes to instead of a chat ID; they answer as soon as Beeper accepts the message
+  or the archive, so the assistant doesn't wait or search again to check; `send_message` with `archiveAfter`
   replies and archives in one call. `list_inbox` gives the whole primary inbox in one call, newest first, with each
   chat's latest messages (since your last message; in a group, the latest exchange). If Beeper ever adds a tool
   with one of our names, ours is kept.

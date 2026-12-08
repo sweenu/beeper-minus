@@ -334,9 +334,12 @@ def fake_beeper_mcp(fake=None):
     server = MCPServer("beeper")
 
     @server.tool()
-    def send_message(chatID: str, text: str) -> str:
+    async def send_message(chatID: str, text: str) -> str:
         if fake is not None:
-            fake["messages"][chatID].append(fake_beeper.text(f"s{len(fake['messages'][chatID])}", chatID, 0, text, is_sender=True))
+            # Like Beeper's: answers before the message is in the chat.
+            msg = fake_beeper.text(f"s{len(fake['messages'][chatID])}", chatID, 0, text, is_sender=True)
+            asyncio.get_running_loop().call_later(fake["fail"]["send_lag"], fake["messages"][chatID].append, msg)
+            await asyncio.sleep(0)
         return f"https://beeper.com/chat/{chatID}"  # like Beeper's: a link, no message
 
     @server.tool()
@@ -538,21 +541,26 @@ async def mcp_tools(api, db, fake, alice, beeper):
             r = await ai.call_tool("send_message", {"chatID": alice, "text": f"hi {title}", "chatTitle": title})
             sent = json.loads(r.content[-1].text)
             assert not r.is_error and sent["status"] == "sent" and sent["chat"] == "Alice" and sent["network"] == "WhatsApp", r
-            assert f"[me] · #s{before}: hi {title}" in sent["message"], sent
+            assert fake["messages"][alice][-1]["text"] == f"hi {title}", fake["messages"][alice][-1]
             before += 1
         # Archiving answers as soon as Beeper accepts it, without waiting for the chat to show it.
         fake["fail"]["archive_lag"] = 1
         started = time.monotonic()
         r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice"})
         assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and time.monotonic() - started < 0.8, r
-        # Reply and archive in one call.
+        # Reply and archive in one call, answered as soon as Beeper accepts, without waiting for the chat to show either.
+        fake["fail"]["send_lag"] = 1
         started = time.monotonic()
-        r = await ai.call_tool("send_message", {"chatID": alice, "text": "done", "chatTitle": "Alice", "archiveAfter": True})
+        new = "!new:beeper.com"  # no earlier messages of mine to mistake for this one
+        fake["chats"][new], fake["messages"][new] = fake_beeper.chat(new, "Newcomer", "Signal", 1), []
+        r = await ai.call_tool("send_message", {"chatID": new, "text": "done", "chatTitle": "Newcomer", "archiveAfter": True})
         out = json.loads(r.content[-1].text)
         assert not r.is_error and out["status"] == "sent" and out["archived"] is True and time.monotonic() - started < 0.8, r
         await asyncio.sleep(1.1)
-        assert fake["chats"][alice]["isArchived"]
-        fake["chats"][alice]["isArchived"], fake["fail"]["archive_lag"] = False, 0
+        assert fake["chats"][alice]["isArchived"] and fake["chats"][new]["isArchived"] and fake["messages"][new][-1]["text"] == "done"
+        fake["chats"][alice]["isArchived"] = False
+        del fake["chats"][new], fake["messages"][new]
+        fake["fail"]["archive_lag"] = fake["fail"]["send_lag"] = 0
         fake["chats"][alice]["participants"]["items"] = []
 
         err, found = await call("search_transcriptions", query="bonjour")
