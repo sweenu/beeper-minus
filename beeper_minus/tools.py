@@ -9,7 +9,7 @@ import json
 import mimetypes
 import re
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import logging
@@ -37,6 +37,15 @@ DESCRIPTIONS = {"download_attachment": (
     "on the computer you run on. Identify the attachment by chatID + messageID (+ index), or by its mxc:// URL. "
     "To read a PDF or text file, or to see an image, use read_attachment instead.")}
 ATTACHMENT_URI = re.compile(r"^beeper-mcp://attachments/([^/]+)/([^/]+)/(\d+)$")  # how Beeper's tools point to an attachment
+# Beeper's tools that act on one chat by ID. They also take the chat's name, checked against the chat, so that whoever
+# approves the call (a person, or an assistant's permission check that never sees tool results) can tell who it goes to.
+NAMED = {
+    "send_message": "\nAnswers with the message as the chat now shows it: no need to look it up again to check it was sent.",
+    "archive_chat": "\nAnswers with the chat's archived state: no need to look it up again to check it.",
+}
+CHAT_NAME = {"type": "string", "description": "The chat's title as search_chats or get_chat shows it, or, in a one-to-one chat, "
+             "the other person's name or phone number. Checked against the chat: a call whose name doesn't match is refused."}
+SENT_WAIT = 5  # seconds to wait for a sent message to show in its chat
 
 INSTRUCTIONS = """The user's Beeper chats: Beeper's own tools (search_chats, list_messages, send_message...), plus voice note
 transcripts and scheduled ("send later") messages from Beeper Minus. Messages come with voice notes' transcripts.
@@ -153,7 +162,7 @@ def make_mcp(beeper, db, transcriber):
             if hidden:
                 log.warning("Beeper tools hidden by Beeper Minus tools of the same name: %s", ", ".join(hidden))
             theirs = [t.model_copy(update={"description": DESCRIPTIONS.get(t.name) or (t.description or "") + NOTE, "output_schema": None})
-                      if t.name in answered else t for t in theirs]
+                      if t.name in answered else named(t) if t.name in NAMED else t for t in theirs]
             return tools + [t for t in theirs if t.name not in ours]
 
         async def call_tool(self, name, arguments, context=None):
@@ -162,11 +171,75 @@ def make_mcp(beeper, db, transcriber):
             if name in answered:
                 out = await answered[name](arguments, context.request_context.request)
                 return CallToolResult(content=[TextContent(type="text", text=json.dumps(out, ensure_ascii=False, indent=2))], structured_content=out)
+            chat_id = chat = None
+            if name in NAMED:
+                arguments = dict(arguments or {})
+                chat_id, chat = await named_chat(arguments, arguments.pop("chatTitle", None))
+            started = datetime.now(timezone.utc)
             try:
                 async with beeper_mcp() as b:
-                    return await b.call_tool(name, arguments)
+                    result = await b.call_tool(name, arguments)
             except Exception as e:
                 raise ToolError(f"Beeper's MCP: {why(e)}")
+            if chat_id and not result.is_error:
+                try:
+                    after = await (sent(chat_id, chat, started) if name == "send_message" else archived(chat_id))
+                except (RuntimeError, aiohttp.ClientError) as e:
+                    after = {"check": f"done, but Beeper Minus couldn't read the chat back: {describe(e)}"}
+                result.content.append(TextContent(type="text", text=json.dumps(after, ensure_ascii=False)))
+            return result
+
+    def named(t):
+        schema = dict(t.input_schema)
+        schema["properties"] = {**schema.get("properties", {}), "chatTitle": CHAT_NAME}
+        schema["required"] = [*schema.get("required", []), "chatTitle"]
+        return t.model_copy(update={"description": (t.description or "") + NAMED[t.name], "input_schema": schema})
+
+    def names(chat):
+        """What the user may call a chat: its title, or the other person's name, username or number."""
+        people = [p for p in (chat.get("participants") or {}).get("items", []) if not p.get("isSelf")]
+        found = [chat.get("title")]
+        if chat.get("type") == "single":
+            found += [p.get(k) for p in people for k in ("fullName", "username", "phoneNumber")]
+        return [n for n in found if n]
+
+    def same(a, b):
+        digits = re.sub(r"\D", "", a), re.sub(r"\D", "", b)
+        if len(digits[0]) >= 6 and re.fullmatch(r"[\d\s+().-]+", a) and re.fullmatch(r"[\d\s+().-]+", b):
+            return digits[0][-9:] == digits[1][-9:]  # +33 6 12… and 06 12… are the same number
+        return " ".join(a.casefold().split()) == " ".join(b.casefold().split())
+
+    async def named_chat(arguments, title):
+        chat_id = arguments.get("chatID") or arguments.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id:
+            raise ToolError("chatID is required")
+        if not isinstance(title, str) or not title.strip():
+            raise ToolError("chatTitle is required: the chat's title, or the other person's name or number")
+        try:
+            chat = await beeper.call("GET", f"/v1/chats/{chat_id}", maxParticipantCount=20)
+        except (RuntimeError, aiohttp.ClientError) as e:
+            raise ToolError(describe(e))
+        known = names(chat)
+        if not any(same(title, n) for n in known):
+            raise ToolError(f"chatTitle {clean(title, 100)!r} doesn't match chat {chat_id}, which is "
+                            + (" / ".join(repr(clean(n, 100)) for n in known) or "untitled"))
+        return chat_id, chat
+
+    async def sent(chat_id, chat, started):
+        # Beeper's send answers before the message is in the chat; read it back so nobody has to search for it.
+        since = started - timedelta(seconds=2)
+        for _ in range(SENT_WAIT * 2):
+            page = await beeper.call("GET", f"/v1/chats/{chat_id}/messages")
+            mine = [m for m in page["items"] if m.get("isSender") and not noise(m) and ts(m) > since]
+            if mine:
+                return {"status": "sent", "chat_id": chat_id, "chat": clean(names(chat)[0] if names(chat) else "", 100),
+                        "network": chat.get("network"), "message": line(max(mine, key=ts))}
+            await asyncio.sleep(0.5)
+        return {"status": "accepted by Beeper, not in the chat yet", "chat_id": chat_id}
+
+    async def archived(chat_id):
+        chat = await beeper.chat(chat_id)
+        return {"chat_id": chat_id, "chat": clean(chat.get("title"), 100), "network": chat.get("network"), "archived": chat.get("isArchived")}
 
     mcp = WithBeeper("beeper-minus", instructions=INSTRUCTIONS)
 

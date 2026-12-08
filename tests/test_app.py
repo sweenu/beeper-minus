@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import io
+import json
 import re
 import logging
 import os
@@ -327,13 +328,25 @@ async def tailscale_users(static):
     await stop()
 
 
-def fake_beeper_mcp():
-    """Beeper's own MCP, as Beeper Server serves it at /v0/mcp: only with the token."""
+def fake_beeper_mcp(fake=None):
+    """Beeper's own MCP, as Beeper Server serves it at /v0/mcp: only with the token. With `fake`, acts on the fake Beeper."""
     server = MCPServer("beeper")
 
     @server.tool()
-    def send_message(chat_id: str, text: str) -> str:
-        return f"sent {text!r} to {chat_id}"
+    def send_message(chatID: str, text: str) -> str:
+        if fake is not None:
+            fake["messages"][chatID].append(fake_beeper.text(f"s{len(fake['messages'][chatID])}", chatID, 0, text, is_sender=True))
+        return f"https://beeper.com/chat/{chatID}"  # like Beeper's: a link, no message
+
+    @server.tool()
+    def archive_chat(chatID: str, archived: bool = True) -> str:
+        if fake is not None:
+            fake["chats"][chatID]["isArchived"] = archived
+        return "ok"
+
+    @server.tool()
+    def react(chatID: str, messageID: str, reactionKey: str) -> str:
+        return f"reacted {reactionKey} to {messageID}"
 
     # Beeper Minus answers these two itself, with Beeper's description and parameters.
     @server.tool()
@@ -371,17 +384,17 @@ async def beeper_tools(static):
     stop = await serve(bm_web.make_app(beeper, open_db(":memory:"), None, static, None, mcp=True), 23393)
     async with Client("http://127.0.0.1:23393/mcp") as ai:
         tools = {t.name: t for t in (await ai.list_tools()).tools}
-        assert {"send_message", "list_scheduled"} <= tools.keys() and "chat_id" in tools["send_message"].input_schema["properties"], tools
-        assert "transcripts" in tools["list_messages"].description and "transcripts" not in (tools["send_message"].description or "")
-        r = await ai.call_tool("send_message", {"chat_id": "!bob", "text": "hi"})
-        assert not r.is_error and r.content[0].text == "sent 'hi' to !bob", r
+        assert {"send_message", "react", "list_scheduled"} <= tools.keys() and "chatID" in tools["react"].input_schema["properties"], tools
+        assert "transcripts" in tools["list_messages"].description and "transcripts" not in (tools["react"].description or "")
+        r = await ai.call_tool("react", {"chatID": "!bob", "messageID": "b1", "reactionKey": "👍"})
+        assert not r.is_error and r.content[0].text == "reacted 👍 to b1", r
         r = await ai.call_tool("list_scheduled", {})
         assert not r.is_error and r.structured_content == {"result": []}, r  # ours, not Beeper's
     await stop_beeper()
     async with Client("http://127.0.0.1:23393/mcp") as ai:
         tools = {t.name for t in (await ai.list_tools()).tools}
-        assert "list_scheduled" in tools and "send_message" not in tools, tools
-        assert (await ai.call_tool("send_message", {"chat_id": "!bob", "text": "hi"})).is_error
+        assert "list_scheduled" in tools and "react" not in tools, tools
+        assert (await ai.call_tool("react", {"chatID": "!bob", "messageID": "b1", "reactionKey": "👍"})).is_error
     await beeper.close()
     await stop()
 
@@ -441,7 +454,7 @@ async def setup_flow(static):
 
 async def mcp_tools(api, db, fake, alice, beeper):
     """An AI assistant reaches transcripts and send later over MCP, like the web app does, next to Beeper's own tools."""
-    stop_beeper_mcp = await serve(fake_beeper_mcp(), 23394)
+    stop_beeper_mcp = await serve(fake_beeper_mcp(fake), 23394)
     beeper.mcp_url = "http://127.0.0.1:23394/v0/mcp"
     async with Client(f"{api}/mcp") as ai:
         async def call(name, **args):
@@ -450,9 +463,32 @@ async def mcp_tools(api, db, fake, alice, beeper):
 
         tools = {t.name: t for t in (await ai.list_tools()).tools}
         assert tools.keys() == {"search_transcriptions", "transcribe_message", "list_scheduled", "schedule_message", "edit_scheduled", "unschedule",
-                                "get_reactions", "wait_for_message", "read_attachment", "download_attachment", "send_message", "list_messages", "search_messages"}, tools.keys()
+                                "get_reactions", "wait_for_message", "read_attachment", "download_attachment", "send_message", "archive_chat", "react", "list_messages", "search_messages"}, tools.keys()
         # Beeper's message tools keep Beeper's parameters and description, and are answered by us.
         assert tools["list_messages"].input_schema["required"] == ["chatID"] and tools["list_messages"].description.startswith("List messages")
+        # Sending and archiving name the chat, checked against it, and answer with what the chat now shows.
+        assert tools["send_message"].input_schema["required"] == ["chatID", "text", "chatTitle"], tools["send_message"].input_schema
+        assert "chatTitle" not in tools["react"].input_schema["properties"]
+        fake["chats"][alice]["participants"]["items"] = [{"id": "@me", "fullName": "Me", "isSelf": True},
+                                                         {"id": "@alice", "fullName": "Alice Martin", "phoneNumber": "+33 6 12 34 56 78"}]
+        before = len(fake["messages"][alice])
+        for title in (None, "Bob", "Me", "06 12 34 56 79"):
+            r = await ai.call_tool("send_message", {"chatID": alice, "text": "hi", **({"chatTitle": title} if title else {})})
+            assert r.is_error and "chatTitle" in r.content[0].text, (title, r)
+        r = await ai.call_tool("send_message", {"chatID": "!nobody", "text": "hi", "chatTitle": "Alice"})
+        assert r.is_error, r
+        assert len(fake["messages"][alice]) == before, "a refused send went through"
+        for title in ("alice", "Alice  Martin", "06 12 34 56 78"):
+            r = await ai.call_tool("send_message", {"chatID": alice, "text": f"hi {title}", "chatTitle": title})
+            sent = json.loads(r.content[-1].text)
+            assert not r.is_error and sent["status"] == "sent" and sent["chat"] == "Alice" and sent["network"] == "WhatsApp", r
+            assert f"[me] · #s{before}: hi {title}" in sent["message"], sent
+            before += 1
+        r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice"})
+        assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and fake["chats"][alice]["isArchived"], r
+        fake["chats"][alice]["isArchived"] = False
+        fake["chats"][alice]["participants"]["items"] = []
+
         err, found = await call("search_transcriptions", query="bonjour")
         assert not err and found and all("Bonjour" in t["text"] for t in found) and found[0]["sent_at"].startswith("20"), found
         assert (await call("search_transcriptions", query="bonjour", chat_id="!nobody"))[1] == []

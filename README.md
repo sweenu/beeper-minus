@@ -14,7 +14,10 @@ own server:
   and `search_messages` keep their parameters but are answered by Beeper Minus: one compact line per
   message, names and texts cleaned up, voice notes with their transcripts. Beeper's `download_attachment`
   (which saves to the server's disk) is answered with a download link and a `curl` command instead, so the
-  assistant can save the file on the computer it runs on. If Beeper ever adds a tool
+  assistant can save the file on the computer it runs on. Beeper's `send_message` and `archive_chat` also take
+  a `chatTitle` (the chat's title, or the other person's name or number), checked against the chat, so an approval
+  prompt says who the message goes to instead of a chat ID; they answer with the sent message as the chat shows it,
+  or the chat's archived state, so the assistant doesn't search again to check. If Beeper ever adds a tool
   with one of our names, ours is kept.
 
 It talks to the Beeper Client API served by **Beeper Server** (headless) or Beeper Desktop. It is not a
