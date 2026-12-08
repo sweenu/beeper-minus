@@ -41,7 +41,7 @@ ATTACHMENT_URI = re.compile(r"^beeper-mcp://attachments/([^/]+)/([^/]+)/(\d+)$")
 # approves the call (a person, or an assistant's permission check that never sees tool results) can tell who it goes to.
 NAMED = {
     "send_message": "\nAnswers with the message as the chat now shows it: no need to look it up again to check it was sent.",
-    "archive_chat": "\nAnswers with the chat's archived state: no need to look it up again to check it.",
+    "archive_chat": "\nAnswers as soon as Beeper accepts the change (the chat may take a few seconds to show it): no need to look it up again to check.",
 }
 CHAT_NAME = {"type": "string", "description": "The chat's title as search_chats or get_chat shows it, or, in a one-to-one chat, "
              "the other person's name or phone number. Checked against the chat: a call whose name doesn't match is refused."}
@@ -205,7 +205,7 @@ def make_mcp(beeper, db, transcriber):
                 raise ToolError(f"Beeper's MCP: {why(e)}")
             if chat_id and not result.is_error:
                 try:
-                    after = await (sent(chat_id, chat, started) if name == "send_message" else archived(chat_id, arguments.get("archived") is not False))
+                    after = await sent(chat_id, chat, started) if name == "send_message" else archived(chat, arguments.get("archived") is not False)
                 except (RuntimeError, aiohttp.ClientError) as e:
                     after = {"check": f"done, but Beeper Minus couldn't read the chat back: {describe(e)}"}
                 if archive:
@@ -220,7 +220,7 @@ def make_mcp(beeper, db, transcriber):
                 r = await b.call_tool("archive_chat", {"chatID": chat_id})
             if r.is_error:
                 return {"archived": False, "archive_error": clean(" ".join(c.text for c in r.content if c.type == "text"), 300)}
-            return {"archived": (await archived(chat_id))["archived"]}
+            return {"archived": True}
         except Exception as e:
             return {"archived": False, "archive_error": why(e)}
 
@@ -273,14 +273,9 @@ def make_mcp(beeper, db, transcriber):
             await asyncio.sleep(0.5)
         return {"status": "accepted by Beeper, not in the chat yet", "chat_id": chat_id}
 
-    async def archived(chat_id, want=True):
-        # Beeper answers before the chat shows the change; wait for it, so nobody searches to check.
-        for _ in range(SENT_WAIT * 2):
-            chat = await beeper.chat(chat_id)
-            if chat.get("isArchived") is want:
-                break
-            await asyncio.sleep(0.5)
-        return {"chat_id": chat_id, "chat": clean(chat.get("title"), 100), "network": chat.get("network"), "archived": chat.get("isArchived")}
+    def archived(chat, want):
+        # Beeper's sync shows the change seconds later; its answer is what counts, so nobody waits or searches to check.
+        return {"chat_id": chat["id"], "chat": clean(names(chat)[0] if names(chat) else "", 100), "network": chat.get("network"), "archived": want}
 
     mcp = WithBeeper("beeper-minus", instructions=INSTRUCTIONS)
 

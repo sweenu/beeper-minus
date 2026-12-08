@@ -9,6 +9,7 @@ import logging
 import os
 import stat
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -539,16 +540,18 @@ async def mcp_tools(api, db, fake, alice, beeper):
             assert not r.is_error and sent["status"] == "sent" and sent["chat"] == "Alice" and sent["network"] == "WhatsApp", r
             assert f"[me] · #s{before}: hi {title}" in sent["message"], sent
             before += 1
-        fake["fail"]["archive_lag"] = 1.5
+        # Archiving answers as soon as Beeper accepts it, without waiting for the chat to show it.
+        fake["fail"]["archive_lag"] = 1
+        started = time.monotonic()
         r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice"})
-        assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and fake["chats"][alice]["isArchived"], r
-        fake["chats"][alice]["isArchived"] = False
-        r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice", "archived": False})  # unarchiving waits for that state
-        assert not r.is_error and json.loads(r.content[-1].text)["archived"] is False, r
-        # Reply and archive in one call: archived once the message is in the chat.
+        assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and time.monotonic() - started < 0.8, r
+        # Reply and archive in one call.
+        started = time.monotonic()
         r = await ai.call_tool("send_message", {"chatID": alice, "text": "done", "chatTitle": "Alice", "archiveAfter": True})
         out = json.loads(r.content[-1].text)
-        assert not r.is_error and out["status"] == "sent" and out["archived"] is True and fake["chats"][alice]["isArchived"], r
+        assert not r.is_error and out["status"] == "sent" and out["archived"] is True and time.monotonic() - started < 0.8, r
+        await asyncio.sleep(1.1)
+        assert fake["chats"][alice]["isArchived"]
         fake["chats"][alice]["isArchived"], fake["fail"]["archive_lag"] = False, 0
         fake["chats"][alice]["participants"]["items"] = []
 
