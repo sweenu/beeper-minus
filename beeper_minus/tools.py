@@ -401,13 +401,13 @@ def make_mcp(beeper, db, transcriber):
 
     @tool
     async def list_inbox() -> dict[str, Any]:
-        """The user's Beeper inbox (primary: not low priority, not archived), newest first, with each chat's latest
+        """The user's Beeper inbox (primary: not low priority, not archived, not pinned), newest first, with each chat's latest
         messages: in a one-to-one chat everything since the user's last message, in a group the latest exchange (until
         a 30-minute silence), 10 at most. older_unread counts the unread messages left out."""
         chats, cursor = [], {}
         while True:
             page = await beeper.call("GET", "/v1/chats/search", inbox="primary", limit=200, **cursor)
-            chats += page["items"]
+            chats += [c for c in page["items"] if not c.get("isPinned")]
             if not page.get("hasMore"):
                 break
             cursor = {"cursor": page["oldestCursor"], "direction": "before"}

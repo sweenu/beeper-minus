@@ -19,7 +19,7 @@ own server:
   prompt says who the message goes to instead of a chat ID; they answer as soon as Beeper accepts the message
   or the archive, so the assistant doesn't wait or search again to check; `send_message` with `archiveAfter`
   replies and archives in one call. `list_inbox` gives the whole primary inbox in one call, newest first, with each
-  chat's latest messages (since your last message; in a group, the latest exchange). If Beeper ever adds a tool
+  chat's latest messages (since your last message; in a group, the latest exchange), pinned chats left out. If Beeper ever adds a tool
   with one of our names, ours is kept.
 
 It talks to the Beeper Client API served by **Beeper Server** (headless) or Beeper Desktop. It is not a

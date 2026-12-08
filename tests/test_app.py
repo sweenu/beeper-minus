@@ -465,7 +465,8 @@ async def inbox(call, fake):
     fake["chats"].clear(), fake["messages"].clear()
     chats = [fake_beeper.chat("!t-alice", "Alice", "WhatsApp", 5, unread=2), fake_beeper.chat("!club", "[Club] Sport", "Signal", 10, type="group", unread=5),
              fake_beeper.chat("!fam", "Family", "Signal", 30, type="group"), fake_beeper.chat("!quiet", "Quiet", "Telegram", 40),
-             fake_beeper.chat("!bob", "Bob", "Telegram", 1, low_priority=True), fake_beeper.chat("!old", "Old", "Slack", 0, archived=True)]
+             fake_beeper.chat("!bob", "Bob", "Telegram", 1, low_priority=True), fake_beeper.chat("!old", "Old", "Slack", 0, archived=True),
+             fake_beeper.chat("!pin", "Pinned", "WhatsApp", 2, unread=1) | {"isPinned": True}]
     fake["chats"].update({c["id"]: c for c in chats})
     fake["messages"].update({c["id"]: [] for c in chats})
     fake["messages"]["!t-alice"] += [T("t1", "!t-alice", 60, "Tu viens ?"), T("t2", "!t-alice", 50, "Oui", is_sender=True),
@@ -479,7 +480,7 @@ async def inbox(call, fake):
         err, out = await call("list_inbox")
         assert not err, out
         ids = [c["chat_id"] for c in out["chats"]]
-        assert ids == ["!t-alice", "!club", "!fam", "!quiet"] and out["count"] == 4, out  # newest first; no low priority, no archive
+        assert ids == ["!t-alice", "!club", "!fam", "!quiet"] and out["count"] == 4, out  # newest first; no low priority, no archive, no pinned
         alice, club, fam, quiet = out["chats"]
         assert [m.split(" · #")[1].split(":")[0] for m in alice["messages"]] == ["t3", "t4"], alice  # since my "Oui"
         assert "[voice note" in alice["messages"][0] and "older_unread" not in alice and alice["type"] == "single", alice
