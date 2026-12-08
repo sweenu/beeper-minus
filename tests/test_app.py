@@ -339,9 +339,11 @@ def fake_beeper_mcp(fake=None):
         return f"https://beeper.com/chat/{chatID}"  # like Beeper's: a link, no message
 
     @server.tool()
-    def archive_chat(chatID: str, archived: bool = True) -> str:
+    async def archive_chat(chatID: str, archived: bool = True) -> str:
         if fake is not None:
-            fake["chats"][chatID]["isArchived"] = archived
+            # Beeper answers before the chat shows as archived: the change comes back through sync.
+            asyncio.get_running_loop().call_later(fake["fail"]["archive_lag"], fake["chats"][chatID].__setitem__, "isArchived", archived)
+            await asyncio.sleep(0)
         return "ok"
 
     @server.tool()
@@ -537,14 +539,17 @@ async def mcp_tools(api, db, fake, alice, beeper):
             assert not r.is_error and sent["status"] == "sent" and sent["chat"] == "Alice" and sent["network"] == "WhatsApp", r
             assert f"[me] · #s{before}: hi {title}" in sent["message"], sent
             before += 1
+        fake["fail"]["archive_lag"] = 1.5
         r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice"})
         assert not r.is_error and json.loads(r.content[-1].text)["archived"] is True and fake["chats"][alice]["isArchived"], r
         fake["chats"][alice]["isArchived"] = False
+        r = await ai.call_tool("archive_chat", {"chatID": alice, "chatTitle": "Alice", "archived": False})  # unarchiving waits for that state
+        assert not r.is_error and json.loads(r.content[-1].text)["archived"] is False, r
         # Reply and archive in one call: archived once the message is in the chat.
         r = await ai.call_tool("send_message", {"chatID": alice, "text": "done", "chatTitle": "Alice", "archiveAfter": True})
         out = json.loads(r.content[-1].text)
         assert not r.is_error and out["status"] == "sent" and out["archived"] is True and fake["chats"][alice]["isArchived"], r
-        fake["chats"][alice]["isArchived"] = False
+        fake["chats"][alice]["isArchived"], fake["fail"]["archive_lag"] = False, 0
         fake["chats"][alice]["participants"]["items"] = []
 
         err, found = await call("search_transcriptions", query="bonjour")
