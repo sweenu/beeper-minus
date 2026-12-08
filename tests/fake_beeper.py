@@ -112,7 +112,7 @@ def make_app(state="ready"):
     app = web.Application()
     chats, messages = seed()
     app["chats"], app["messages"], app["sockets"] = chats, messages, []
-    app["fail"] = {"search": 0, "messages": set()}  # requests to refuse next (chat IDs for messages), to test recovery
+    app["fail"] = {"search": 0, "messages": set(), "garbage": set()}  # requests to refuse next (chat IDs for messages), to test recovery
     app["page"] = 200  # most chats a search returns per page
     # Sign-in and encryption setup, as GET /v1/app/setup reports it.
     app["setup"] = {"state": state, "e2ee": {}, "verification": None}
@@ -345,6 +345,9 @@ def make_app(state="ready"):
         if request.match_info["id"] in app["fail"]["messages"]:
             app["fail"]["messages"].discard(request.match_info["id"])
             raise web.HTTPInternalServerError()
+        if request.match_info["id"] in app["fail"]["garbage"]:  # an error page from a proxy, say
+            app["fail"]["garbage"].discard(request.match_info["id"])
+            return web.Response(text="<html>oops</html>", content_type="text/html")
         return web.json_response({"items": list(reversed(messages[request.match_info["id"]])), "hasMore": False})
 
     @routes.get("/v1/messages/search")

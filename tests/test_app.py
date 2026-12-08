@@ -457,7 +457,7 @@ async def inbox(call, fake):
     T = fake_beeper.text
     saved = dict(fake["chats"]), dict(fake["messages"])
     fake["chats"].clear(), fake["messages"].clear()
-    chats = [fake_beeper.chat("!t-alice", "Alice", "WhatsApp", 5, unread=2), fake_beeper.chat("!club", "Club", "Signal", 10, type="group", unread=5),
+    chats = [fake_beeper.chat("!t-alice", "Alice", "WhatsApp", 5, unread=2), fake_beeper.chat("!club", "[Club] Sport", "Signal", 10, type="group", unread=5),
              fake_beeper.chat("!fam", "Family", "Signal", 30, type="group"), fake_beeper.chat("!quiet", "Quiet", "Telegram", 40),
              fake_beeper.chat("!bob", "Bob", "Telegram", 1, low_priority=True), fake_beeper.chat("!old", "Old", "Slack", 0, archived=True)]
     fake["chats"].update({c["id"]: c for c in chats})
@@ -478,21 +478,26 @@ async def inbox(call, fake):
         assert [m.split(" · #")[1].split(":")[0] for m in alice["messages"]] == ["t3", "t4"], alice  # since my "Oui"
         assert "[voice note" in alice["messages"][0] and "older_unread" not in alice and alice["type"] == "single", alice
         assert [m.rsplit(": ", 1)[1] for m in club["messages"]] == ["Ce soir ?", "Oui 20h", "Je réserve"], club  # the burst
-        assert club["older_unread"] == 2 and club["type"] == "group" and club["title"] == "Club", club
+        assert club["older_unread"] == 2 and club["type"] == "group" and club["title"] == "Club  Sport", club
+        # The title as listed (brackets cleaned out) is accepted as chatTitle.
+        err, msg = await call("archive_chat", chatID="!club", chatTitle=club["title"])
+        assert not err and fake["chats"]["!club"]["isArchived"], msg
+        fake["chats"]["!club"]["isArchived"] = False
         assert [m.rsplit(": ", 1)[1] for m in fam["messages"]] == ["Dimanche midi"] and quiet["messages"] == [], (fam, quiet)
         # I wrote last in the group: just my message, and everything unread is older.
         fake["messages"]["!club"].append(T("c6", "!club", 1, "J'arrive", is_sender=True))
         # Ten at most.
         fake["messages"]["!t-alice"] += [T(f"n{i}", "!t-alice", 4, f"msg {i}") for i in range(12)]
-        fake["page"], fake["fail"]["messages"] = 2, {"!fam"}  # two chats a page; Family's messages fail once
+        fake["page"], fake["fail"]["messages"], fake["fail"]["garbage"] = 2, {"!fam"}, {"!quiet"}  # two chats a page; two reads fail once
         err, out = await call("list_inbox")
         assert not err and out["count"] == 4, out
         alice, club, fam, _ = out["chats"]
         assert len(alice["messages"]) == 10 and "older_unread" not in alice, alice
         assert [m.rsplit(": ", 1)[1] for m in club["messages"]] == ["J'arrive"] and club["older_unread"] == 5, club
         assert fam["error"] and fam["messages"] == [] and fam["title"] == "Family", fam
+        assert out["chats"][3]["error"] and out["chats"][3]["messages"] == [], out["chats"][3]
     finally:
-        fake["page"], fake["fail"]["messages"] = 200, set()
+        fake["page"], fake["fail"]["messages"], fake["fail"]["garbage"] = 200, set(), set()
         fake["chats"].clear(), fake["messages"].clear()
         fake["chats"].update(saved[0]), fake["messages"].update(saved[1])
 

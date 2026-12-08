@@ -256,7 +256,7 @@ def make_mcp(beeper, db, transcriber):
         except (RuntimeError, aiohttp.ClientError) as e:
             raise ToolError(describe(e))
         known = names(chat)
-        if not any(same(title, n) for n in known):
+        if not any(same(title, n) or same(title, clean(n, 100)) for n in known):  # also as list_inbox shows it
             raise ToolError(f"chatTitle {clean(title, 100)!r} doesn't match chat {chat_id}, which is "
                             + (" / ".join(repr(clean(n, 100)) for n in known) or "untitled"))
         return chat_id, chat
@@ -438,9 +438,9 @@ def make_mcp(beeper, db, transcriber):
                 async with gate:
                     # shortcut: one page of messages per chat (Beeper's default size); page further if noise ever hides the latest ones.
                     page = await beeper.call("GET", f"/v1/chats/{chat['id']}/messages")
-            except (RuntimeError, aiohttp.ClientError) as e:
-                return out | {"messages": [], "error": describe(e)}
-            picked = latest(sorted((m for m in page["items"] if not noise(m)), key=ts, reverse=True), chat.get("type") == "group")
+                picked = latest(sorted((m for m in page["items"] if not noise(m)), key=ts, reverse=True), chat.get("type") == "group")
+            except Exception as e:  # a timeout or a bad reply on one chat must not lose the whole inbox
+                return out | {"messages": [], "error": describe(e) if isinstance(e, (RuntimeError, aiohttp.ClientError)) else repr(e)}
             known = transcripts(chat["id"])
             out["messages"] = [line(m, known.get(m["id"])) for m in picked]
             left = out["unread"] - sum(not m.get("isSender") for m in picked)
